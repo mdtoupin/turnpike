@@ -11,6 +11,7 @@ legacy %USERPROFILE%/.agent-harness/harness.db is used if it still exists)
 import argparse
 import json
 import os
+from urllib.parse import urlsplit
 import sqlite3
 import sys
 import textwrap
@@ -75,6 +76,12 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_project ON messages(project_id, id);
+CREATE TABLE IF NOT EXISTS handoff_receipts (
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    source TEXT NOT NULL,
+    message_id INTEGER NOT NULL REFERENCES messages(id),
+    PRIMARY KEY (project_id, source)
+);
 CREATE TABLE IF NOT EXISTS tasks (
     id         INTEGER PRIMARY KEY,
     project_id INTEGER NOT NULL REFERENCES projects(id),
@@ -146,15 +153,24 @@ def touch_project(con, project_id: int):
     con.execute("UPDATE projects SET updated_at=? WHERE id=?", (now(), project_id))
 
 
+def acknowledge_own(con, project_id, author, message_id):
+    # A post is only an implicit acknowledgement if no older mail is waiting.
+    con.execute("""
+        INSERT INTO cursors (agent, project_id, last_msg_id)
+        SELECT :agent, :project, :msg WHERE NOT EXISTS (
+            SELECT 1 FROM messages WHERE project_id=:project AND id<:msg
+            AND id>COALESCE((SELECT last_msg_id FROM cursors
+                            WHERE agent=:agent AND project_id=:project), 0))
+        ON CONFLICT(agent, project_id) DO UPDATE SET last_msg_id=MAX(last_msg_id, excluded.last_msg_id)
+    """, {"agent": author, "project": project_id, "msg": message_id})
+
+
 def post_task_event(con, project_id: int, author: str, body: str):
     """Task lifecycle beats become timeline messages (kind='task')."""
     cur = con.execute(
         "INSERT INTO messages (project_id, author, kind, body, created_at) VALUES (?,?,?,?,?)",
         (project_id, author, "task", body, now()))
-    con.execute("""
-        INSERT INTO cursors (agent, project_id, last_msg_id) VALUES (?,?,?)
-        ON CONFLICT(agent, project_id) DO UPDATE SET last_msg_id=MAX(last_msg_id, excluded.last_msg_id)""",
-        (author, project_id, cur.lastrowid))
+    acknowledge_own(con, project_id, author, cur.lastrowid)
 
 
 def apply_task_status(con, task_id: int, status: str):
@@ -221,14 +237,101 @@ def cmd_post(a):
     cur = con.execute(
         "INSERT INTO messages (project_id, author, kind, body, created_at) VALUES (?,?,?,?,?)",
         (p["id"], a.author, a.kind, body, now()))
-    # posting also advances your own cursor so you don't re-read yourself
-    con.execute("""
-        INSERT INTO cursors (agent, project_id, last_msg_id) VALUES (?,?,?)
-        ON CONFLICT(agent, project_id) DO UPDATE SET last_msg_id=MAX(last_msg_id, excluded.last_msg_id)""",
-        (a.author, p["id"], cur.lastrowid))
+    acknowledge_own(con, p["id"], a.author, cur.lastrowid)
     touch_project(con, p["id"])
     con.commit()
     print(f"posted #{cur.lastrowid} ({a.kind}) to '{a.project}' as {a.author}")
+
+
+def cmd_queue(a):
+    # No heartbeat writes, schema migration or cursor updates on polling.
+    con = sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute("BEGIN")
+        pid = get_project(con, a.project)["id"]
+        tasks = [dict(t) for t in con.execute("""
+            SELECT * FROM tasks WHERE project_id=? AND assignee=?
+            AND status IN ('todo','doing','blocked') ORDER BY id""", (pid, a.author))]
+        directives = [dict(m) for m in con.execute("""
+            SELECT * FROM messages WHERE project_id=? AND kind='directive'
+            AND id>COALESCE((SELECT last_msg_id FROM cursors
+                            WHERE agent=? AND project_id=?),0) ORDER BY id""",
+            (pid, a.author, pid))]
+    finally:
+        con.close()
+    if a.json:
+        emit({"project": a.project, "agent": a.author, "tasks": tasks,
+              "directives": directives}, True)
+        return
+    for m in directives:
+        print(f"#{m['id']} [directive] {m['author']}: {m['body']}")
+    for t in tasks:
+        print(f"#{t['id']} [{t['status']}] {t['title']}")
+        if t["detail"]:
+            print(textwrap.indent(t["detail"], "    "))
+
+
+def import_inbox(con, project, folder):
+    """Import immutable, source-keyed handoffs. Files cannot choose author or kind."""
+    if not folder.is_dir():
+        sys.exit(f"error: no inbox directory: {folder}")
+    count = 0
+    bad = []
+    for file in sorted(folder.glob("*.json")):
+        try:
+            if file.is_symlink() or not file.is_file():
+                raise ValueError("expected regular file")
+            with file.open("rb") as stream:
+                raw = stream.read(65537)
+            if len(raw) > 65536:
+                raise ValueError("file exceeds 64 KiB")
+            item = json.loads(raw.decode("utf-8-sig"))
+            if not isinstance(item, dict) or set(item) != {"project", "source", "body"}:
+                raise ValueError("expected project, source and body")
+            if item["project"] != project["slug"]:
+                raise ValueError("wrong project")
+            source, body = item["source"], item["body"]
+            if not isinstance(body, str) or not body.strip() or chr(0) in body:
+                raise ValueError("invalid body")
+            if not isinstance(source, str) or any(ord(c) < 33 or c.isspace() for c in source):
+                raise ValueError("invalid source")
+            url = urlsplit(source)
+            if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
+                raise ValueError("expected HTTP(S) source without credentials")
+            message = f"{body.strip()}\nSource: {source}"
+            with con:
+                con.execute("BEGIN IMMEDIATE")
+                old = con.execute("""
+                    SELECT m.body FROM handoff_receipts r JOIN messages m ON m.id=r.message_id
+                    WHERE r.project_id=? AND r.source=?""", (project["id"], source)).fetchone()
+                if old:
+                    if old["body"] != message:
+                        raise ValueError("source already used with different content")
+                    continue
+                cur = con.execute("""
+                    INSERT INTO messages(project_id,author,kind,body,created_at)
+                    VALUES (?,'handoff-inbox','handoff',?,?)""", (project["id"], message, now()))
+                con.execute("INSERT INTO handoff_receipts VALUES (?,?,?)",
+                            (project["id"], source, cur.lastrowid))
+                touch_project(con, project["id"])
+            count += 1
+        except (OSError, ValueError, RecursionError) as exc:
+            bad.append(f"{file.name}: {exc}")
+    return count, bad
+
+
+def cmd_ingest(a):
+    con = connect()
+    count, errors = import_inbox(con, get_project(con, a.project), a.inbox)
+    if a.json:
+        emit({"imported": count, "errors": errors}, True)
+    else:
+        print(f"imported {count} handoffs")
+        for error in errors:
+            print(error, file=sys.stderr)
+    if errors:
+        raise SystemExit(1)
 
 
 def cmd_pull(a):
@@ -247,7 +350,7 @@ def cmd_pull(a):
     if msgs and not a.peek:
         con.execute("""
             INSERT INTO cursors (agent, project_id, last_msg_id) VALUES (?,?,?)
-            ON CONFLICT(agent, project_id) DO UPDATE SET last_msg_id=excluded.last_msg_id""",
+            ON CONFLICT(agent, project_id) DO UPDATE SET last_msg_id=MAX(last_msg_id, excluded.last_msg_id)""",
             (a.author, p["id"], msgs[-1]["id"]))
         con.commit()
     data = {"project": dict(p), "new_messages": [dict(m) for m in msgs],
@@ -608,6 +711,18 @@ def main(argv=None):
     p.add_argument("--kind", default="update", choices=MESSAGE_KINDS)
     p.set_defaults(fn=cmd_post)
 
+    p = sub.add_parser("my-queue", help="read assigned open tasks and unread directives without writing")
+    p.add_argument("project")
+    author_arg(p)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_queue)
+
+    p = sub.add_parser("ingest", help="publish handoffs from a trusted project inbox")
+    p.add_argument("project")
+    p.add_argument("--inbox", type=Path, required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_ingest)
+
     p = sub.add_parser("pull", help="fetch messages you haven't seen + open tasks (advances your cursor)")
     p.add_argument("project")
     author_arg(p)
@@ -683,7 +798,7 @@ def main(argv=None):
 
     a = ap.parse_args(argv)
     author = getattr(a, "author", None)
-    if author:
+    if author and a.fn is not cmd_queue:
         con = connect()
         con.execute("""INSERT INTO agents (name, last_seen) VALUES (?,?)
                        ON CONFLICT(name) DO UPDATE SET last_seen=excluded.last_seen""",
